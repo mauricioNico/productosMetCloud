@@ -132,25 +132,27 @@ jobs:
 
           Write-Host "Imagenes disponibles: $($urls.Count)"
 
+          # Orden cronologico por fecha y hora incluidas en la URL.
+          # Seleccionar las seis mas recientes sin depender del orden del HTML.
           $urls = @(
             $urls |
-            Select-Object -First 6
+            Sort-Object -Unique |
+            Select-Object -Last 6
           )
 
           if ($urls.Count -lt 2) {
-
             throw "No se encontraron suficientes imagenes"
-
           }
 
+          Write-Host "Orden cronologico (antigua -> reciente):"
+          for ($i = 0; $i -lt $urls.Count; $i++) {
+            Write-Host ("goes_{0:D2}.jpg <- {1}" -f ($i + 1), $urls[$i])
+            if ($i -gt 0 -and [string]::CompareOrdinal($urls[$i - 1], $urls[$i]) -ge 0) {
+              throw "Orden cronologico incorrecto en las imagenes satelitales"
+            }
+          }
 
-          # ======================================================
-          # ClimaSur entrega primero la mas reciente.
-          # Invertimos para generar la animacion cronologicamente.
-          # ======================================================
-
-          [array]::Reverse($urls)
-
+          "ClimaSur: $($urls.Count) imagenes, de $($urls[0]) a $($urls[-1])." >> $env:GITHUB_STEP_SUMMARY
 
           Add-Type -AssemblyName System.Drawing
 
