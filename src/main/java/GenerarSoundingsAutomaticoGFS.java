@@ -48,7 +48,7 @@ public class GenerarSoundingsAutomaticoGFS {
             new PuntoSounding("Villa_Reynolds", -33.7299, -65.3874),
             new PuntoSounding("Comodoro_Rivadavia", -45.8641, -67.4966),
             new PuntoSounding("Rio_Gallegos", -51.6230, -69.2168),
-            new PuntoSounding("Marambio", -64.14, -56.4)
+            new PuntoSounding("Marambio", -64.2392, -56.6308)
     };
 
     public static void main(String[] args) {

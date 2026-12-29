@@ -29,6 +29,13 @@ from metpy.plots import SkewT
 from metpy.units import units
 import metpy.calc as mpcalc
 
+from gfs_superficie import (
+    elevacion_ad_ft,
+    M_A_FT, altura_geopotencial_m, altura_lcl_agl_ft, humedad_fraccion,
+    leer_altura_superficie, leer_campo_punto, leer_presion_superficie,
+    temperatura_c,
+)
+
 logging.getLogger("cfgrib").setLevel(logging.ERROR)
 logging.getLogger("eccodes").setLevel(logging.ERROR)
 
@@ -249,11 +256,43 @@ def preparar_perfiles(archivo, lat, lon):
     ds_u = abrir_por_shortname(archivo, "u", {"typeOfLevel": "isobaricInhPa"})
     ds_v = abrir_por_shortname(archivo, "v", {"typeOfLevel": "isobaricInhPa"})
 
-    # Algunos GRIB pueden traer gh o z. No es obligatorio para el Skew-T,
-    # pero lo dejamos abierto por si se quiere extender luego.
+    # Altura geopotencial real del perfil para referir el LCL al terreno.
     ds_gh = abrir_por_shortname(archivo, "gh", {"typeOfLevel": "isobaricInhPa"})
     if ds_gh is None:
         ds_gh = abrir_por_shortname(archivo, "z", {"typeOfLevel": "isobaricInhPa"})
+
+    ps = leer_presion_superficie(archivo, lat, lon, abrir_por_shortname, seleccionar_punto)
+    zs = leer_altura_superficie(archivo, lat, lon, abrir_por_shortname, seleccionar_punto)
+    if not np.isfinite(ps):
+        raise RuntimeError("Falta la presión de superficie (SP/PRES); no se puede identificar el terreno.")
+
+    def campo(candidatos):
+        return leer_campo_punto(archivo, lat, lon, abrir_por_shortname,
+                               seleccionar_punto, candidatos)
+
+    ts = temperatura_c(campo([("2t", "heightAboveGround", 2),
+                               ("t", "heightAboveGround", 2)]))
+    tds = temperatura_c(campo([("2d", "heightAboveGround", 2),
+                                ("dpt", "heightAboveGround", 2)]))
+    if not np.isfinite(tds) and np.isfinite(ts):
+        rh_s = float(np.asarray(humedad_fraccion(campo([
+            ("2r", "heightAboveGround", 2), ("r", "heightAboveGround", 2)
+        ]))).squeeze())
+        if np.isfinite(rh_s) and rh_s > 0:
+            tds = float(mpcalc.dewpoint_from_relative_humidity(
+                ts * units.degC, rh_s * units.dimensionless).to("degC").magnitude)
+    us_da = campo([("10u", "heightAboveGround", 10), ("u", "heightAboveGround", 10)])
+    vs_da = campo([("10v", "heightAboveGround", 10), ("v", "heightAboveGround", 10)])
+    us = float(np.asarray(us_da.values).squeeze()) if us_da is not None else np.nan
+    vs = float(np.asarray(vs_da.values).squeeze()) if vs_da is not None else np.nan
+    if not all(np.isfinite(x) for x in (ts, tds, us, vs)):
+        raise RuntimeError("Faltan T/Td a 2 m o U/V a 10 m; no se puede iniciar la parcela SFC.")
+    tds = min(tds, ts)
+
+    p_z, z = extraer_perfil_isobarico(ds_gh, lat, lon)
+    if ds_gh is not None and z is not None:
+        da_z = extraer_variable_principal(seleccionar_punto(ds_gh, lat, lon))
+        z = np.asarray(altura_geopotencial_m(da_z), dtype=float).reshape(-1)
 
     p_t, t = extraer_perfil_isobarico(ds_t, lat, lon)
     p_r, rh = extraer_perfil_isobarico(ds_r, lat, lon)
@@ -273,11 +312,20 @@ def preparar_perfiles(archivo, lat, lon):
 
     # Corregido: antes de interpolar, se ordena cada eje de presión.
     # Si no se hace esto, np.interp puede devolver todo NaN y el perfil queda vacío.
-    rh_interp = interp_isobarico_seguro(p_r, rh, pres)
-    u_interp = interp_isobarico_seguro(p_u, u, pres)
-    v_interp = interp_isobarico_seguro(p_v, v, pres)
+    # Filtrar también los orígenes, para no interpolar desde niveles bajo tierra.
+    def interp_atm(p_src, valores):
+        p_src = np.asarray(p_src, dtype=float)
+        valores = np.asarray(valores, dtype=float)
+        ok = np.isfinite(p_src) & (p_src < ps)
+        return interp_isobarico_seguro(p_src[ok], valores[ok], pres)
 
-    rh_frac = normalizar_rh_fraccion(rh_interp)
+    da_r = extraer_variable_principal(seleccionar_punto(ds_r, lat, lon))
+    rh = np.asarray(humedad_fraccion(da_r), dtype=float).reshape(-1)
+    rh_interp = interp_atm(p_r, rh)
+    u_interp = interp_atm(p_u, u)
+    v_interp = interp_atm(p_v, v)
+
+    rh_frac = np.clip(rh_interp, 0.0001, 1.0)
 
     mascara = (
         np.isfinite(pres) &
@@ -285,7 +333,7 @@ def preparar_perfiles(archivo, lat, lon):
         np.isfinite(rh_frac) &
         np.isfinite(u_interp) &
         np.isfinite(v_interp) &
-        (pres > 0)
+        (pres > 0) & (pres < ps)
     )
 
     pres = pres[mascara]
@@ -312,14 +360,16 @@ def preparar_perfiles(archivo, lat, lon):
           f"Presión máx={np.nanmax(pres):.0f} hPa | "
           f"Presión mín={np.nanmin(pres):.0f} hPa")
 
-    p = pres * units.hPa
-    T = temp_c * units.degC
-    RH = rh_frac * units.dimensionless
-    Td = mpcalc.dewpoint_from_relative_humidity(T, RH)
-    U = u_interp * units("m/s")
-    V = v_interp * units("m/s")
-
-    return p, T, Td, U, V, ds_t
+    # La parcela superficial se inicia en PSFC con T/Td de 2 m.
+    td_perfil = mpcalc.dewpoint_from_relative_humidity(
+        temp_c * units.degC, rh_frac * units.dimensionless).to("degC").magnitude
+    p = np.r_[ps, pres] * units.hPa
+    T = np.r_[ts, temp_c] * units.degC
+    Td = np.r_[tds, td_perfil] * units.degC
+    U = np.r_[us, u_interp] * units("m/s")
+    V = np.r_[vs, v_interp] * units("m/s")
+    print(f"SFC GFS: {ps:.1f} hPa | orografía={zs:.1f} m | T/Td={ts:.1f}/{tds:.1f} °C")
+    return p, T, Td, U, V, ds_t, (ps, zs, p_z, z)
 
 
 def _valor_en_presion(p, campo, nivel_hpa):
@@ -379,9 +429,13 @@ def calcular_temperatura_convectiva(p, T, Td):
         return np.nan
 
 
-def calcular_indices(p, T, Td, U, V):
+def calcular_indices(p, T, Td, U, V, superficie):
     indices = {
         "LCL": np.nan,
+        "LCL_AGL_FT": np.nan,
+        "LCL_MSL_FT": np.nan,
+        "SFC_HGT_FT": superficie[1] * M_A_FT,
+        "SFC_P_HPA": superficie[0],
         "SBCAPE": np.nan,
         "SBCIN": np.nan,
         "MLCAPE": np.nan,
@@ -407,6 +461,9 @@ def calcular_indices(p, T, Td, U, V):
     try:
         lcl_p, _ = mpcalc.lcl(p[0], T[0], Td[0])
         indices["LCL"] = float(lcl_p.to("hPa").magnitude)
+        indices["LCL_AGL_FT"] = altura_lcl_agl_ft(indices["LCL"], *superficie)
+        if np.isfinite(indices["LCL_AGL_FT"]):
+            indices["LCL_MSL_FT"] = indices["LCL_AGL_FT"] + indices["SFC_HGT_FT"]
     except Exception as e:
         print(f"⚠ No se pudo calcular LCL: {e}")
 
@@ -538,7 +595,10 @@ def categoria_color(nombre, valor):
 def dibujar_panel_indices(skew, indices):
     """Panel coloreado con índices termodinámicos/dinámicos."""
     filas = [
-        ("LCL", fmt_lcl_pies(indices["LCL"]), "black"),
+        ("LCL GFS", fmt_indice(indices["LCL_AGL_FT"], 0, " ft AGL"), "black"),
+        ("LCL MSL", fmt_indice(indices["LCL_MSL_FT"], 0, " ft"), "black"),
+        ("Orog. GFS", fmt_indice(indices["SFC_HGT_FT"], 0, " ft MSL"), "black"),
+        ("P SFC", fmt_indice(indices["SFC_P_HPA"], 1, " hPa"), "black"),
         ("SBCAPE", fmt_indice(indices["SBCAPE"], 0, " J/kg"), categoria_color("SBCAPE", indices["SBCAPE"])),
         ("SBCIN", fmt_indice(indices["SBCIN"], 0, " J/kg"), "black"),
         ("MLCAPE", fmt_indice(indices["MLCAPE"], 0, " J/kg"), categoria_color("MLCAPE", indices["MLCAPE"])),
@@ -553,10 +613,16 @@ def dibujar_panel_indices(skew, indices):
         ("PWAT", fmt_indice(indices["PWAT"], 1, " mm"), "black"),
     ]
 
+    if np.isfinite(indices.get("AD_HGT_FT", np.nan)):
+        filas[2:2] = [
+            ("LCL rel. AD*", fmt_indice(indices["LCL_AD_AGL_FT"], 0, " ft"), "black"),
+            ("Elev. AD", fmt_indice(indices["AD_HGT_FT"], 0, " ft MSL"), "black"),
+            ("*Referencia", "geométrica, no techo", "black"),
+        ]
     x0, y0, dy = 0.018, 0.032, 0.023
     skew.ax.text(
         x0 - 0.008, y0 - 0.010,
-        "\n".join([" " * 39] * (len(filas) + 1)),
+        "\n".join([" " * 46] * (len(filas) + 1)),
         transform=skew.ax.transAxes,
         fontsize=8.0, va="bottom", ha="left",
         bbox=dict(boxstyle="round", facecolor="white", alpha=0.88, edgecolor="gray")
@@ -589,21 +655,6 @@ def presion_a_pies_estandar(p_hpa):
         return float(altura.to("feet").magnitude)
     except Exception:
         return np.nan
-
-
-def fmt_lcl_pies(lcl_hpa):
-    """
-    Formatea el LCL en pies a partir de su presión.
-    """
-    if not np.isfinite(lcl_hpa):
-        return "s/d"
-
-    altura_ft = presion_a_pies_estandar(lcl_hpa)
-
-    if not np.isfinite(altura_ft):
-        return "s/d"
-
-    return f"{altura_ft:.0f} ft"
 
 
 def anotar_temperatura_y_altura_desde_500(skew, p, T):
@@ -755,13 +806,16 @@ def graficar_barbas_niveles_significativos(skew, p, U, V):
 def generar_sounding(archivo, carpeta_salidas, lat, lon, nombre_punto):
     carpeta_salidas.mkdir(parents=True, exist_ok=True)
 
-    p, T, Td, U, V, ds_t = preparar_perfiles(archivo, lat, lon)
+    p, T, Td, U, V, ds_t, superficie = preparar_perfiles(archivo, lat, lon)
 
     # Se limita el sondeo a 150 hPa para evitar graficar niveles estratosféricos
     # innecesarios y para mantener una escala más útil en el análisis operativo.
     p, T, Td, U, V = filtrar_perfil_hasta_150_hpa(p, T, Td, U, V)
 
-    indices = calcular_indices(p, T, Td, U, V)
+    indices = calcular_indices(p, T, Td, U, V, superficie)
+
+    indices["AD_HGT_FT"] = elevacion_ad_ft(nombre_punto)
+    indices["LCL_AD_AGL_FT"] = indices["LCL_MSL_FT"] - indices["AD_HGT_FT"]
 
     fecha, ciclo, fff = obtener_ciclo_desde_nombre(archivo.name)
     valid_time = obtener_datetime_valido(ds_t)
@@ -790,7 +844,12 @@ def generar_sounding(archivo, carpeta_salidas, lat, lon, nombre_punto):
     # Viento en niveles significativos.
     graficar_barbas_niveles_significativos(skew, p, U, V)
 
-    skew.ax.set_ylim(1000, NIVEL_TOPE_HPA)
+    ps = superficie[0]
+    limite_inferior = max(1000.0, np.ceil((ps + 1) / 25.0) * 25.0)
+    skew.ax.set_ylim(limite_inferior, NIVEL_TOPE_HPA)
+    if ps < limite_inferior:
+        skew.ax.axhspan(ps, limite_inferior, color="#eeeeee", alpha=0.85, zorder=1)
+    skew.ax.axhline(ps, color="#666666", linewidth=0.8, linestyle="--", zorder=3)
     skew.ax.set_xlim(-45, 35)
     skew.ax.set_xlabel("Temperatura (°C)")
     skew.ax.set_ylabel("Presión (hPa)")
@@ -841,7 +900,7 @@ def generar_sounding(archivo, carpeta_salidas, lat, lon, nombre_punto):
 
 
 def main():
-    print("Usando sounding_gfs.py v5 - SFC/MU parcel, MUCAPE, SWEAT, Tc y panel categorizado")
+    print("Usando sounding_gfs.py v6 - superficie GFS real y LCL ft AGL")
 
     if len(sys.argv) < 6:
         print("Uso: sounding_gfs.py archivo_grib carpeta_salidas lat lon nombre_punto")
