@@ -66,7 +66,7 @@ public class DescargaGFSMenu {
             new PuntoMeteograma("Villa_Reynolds", -33.7299, -65.3874),
             new PuntoMeteograma("Comodoro_Rivadavia", -45.8641, -67.4966),
             new PuntoMeteograma("Rio_Gallegos", -51.6230, -69.2168),
-            new PuntoMeteograma("Marambio", -64.14, -56.40)
+            new PuntoMeteograma("Marambio", -64.2392, -56.6308)
     };
 
     public static void main(String[] args) {

@@ -14,6 +14,9 @@ import matplotlib.dates as mdates
 from matplotlib.colors import BoundaryNorm, ListedColormap
 from matplotlib.patches import Patch
 
+from gfs_superficie import (humedad_fraccion, interp_perfil_atmosferico,
+                            leer_presion_superficie)
+
 logging.getLogger("cfgrib").setLevel(logging.ERROR)
 logging.getLogger("eccodes").setLevel(logging.ERROR)
 
@@ -704,7 +707,7 @@ def main():
         sys.exit(1)
 
     niveles_verticales = np.array(
-        [1000, 950, 925, 900, 850, 800, 750, 700, 650, 600, 550, 500, 450, 400],
+        [1050, 1025, 1000, 975, 950, 925, 900, 875, 850, 800, 750, 700, 650, 600, 550, 500, 450, 400],
         dtype=float
     )
 
@@ -734,6 +737,7 @@ def main():
     lcdc_list = []
     ceiling_msl_m_list = []
     surface_hgt_m_list = []
+    surface_pressure_list = []
 
     perfiles_t = []
     perfiles_rh = []
@@ -937,19 +941,25 @@ def main():
         da_surface_hgt = extraer_dataarray_punto(ds_surface_hgt, lat, lon)
         surface_hgt_m = normalizar_altura_m_desde_da(da_surface_hgt)
 
+        ps = leer_presion_superficie(archivo, lat, lon, abrir_por_shortname, seleccionar_punto)
+        if not np.isfinite(ps):
+            print("  ⚠ Sin presión de superficie: perfil vertical omitido para esta hora.")
+
         lev_t, val_t = extraer_perfil_isobarico(ds_t, lat, lon)
         lev_r, val_r = extraer_perfil_isobarico(ds_r, lat, lon)
         lev_u, val_u = extraer_perfil_isobarico(ds_u, lat, lon)
         lev_v, val_v = extraer_perfil_isobarico(ds_v, lat, lon)
 
-        perfil_t = interp_perfil(lev_t, val_t, niveles_verticales)
+        perfil_t = interp_perfil_atmosferico(lev_t, val_t, niveles_verticales, ps)
         perfil_t = np.where(perfil_t > 100, perfil_t - 273.15, perfil_t)
 
-        perfil_r = interp_perfil(lev_r, val_r, niveles_verticales)
-        perfil_r = np.array([normalizar_porcentaje(x) for x in perfil_r])
+        da_r = extraer_dataarray_punto(ds_r, lat, lon)
+        val_r_pct = (np.asarray(humedad_fraccion(da_r)).reshape(-1) * 100.0
+                     if da_r is not None else None)
+        perfil_r = interp_perfil_atmosferico(lev_r, val_r_pct, niveles_verticales, ps)
 
-        perfil_u = interp_perfil(lev_u, val_u, niveles_verticales)
-        perfil_v = interp_perfil(lev_v, val_v, niveles_verticales)
+        perfil_u = interp_perfil_atmosferico(lev_u, val_u, niveles_verticales, ps)
+        perfil_v = interp_perfil_atmosferico(lev_v, val_v, niveles_verticales, ps)
 
         unidades_tp = ""
         if da_tp is not None:
@@ -998,6 +1008,7 @@ def main():
         lcdc_list.append(lcdc)
         ceiling_msl_m_list.append(ceiling_msl_m)
         surface_hgt_m_list.append(surface_hgt_m)
+        surface_pressure_list.append(ps)
 
         perfiles_t.append(perfil_t)
         perfiles_rh.append(perfil_r)
@@ -1030,7 +1041,8 @@ def main():
         "refc": refc_list,
         "lcdc": lcdc_list,
         "ceiling_msl_m": ceiling_msl_m_list,
-        "surface_hgt_m": surface_hgt_m_list
+        "surface_hgt_m": surface_hgt_m_list,
+        "surface_pressure_hpa": surface_pressure_list
     })
 
     df["tiempo"] = pd.to_datetime(df["tiempo"])
@@ -1196,10 +1208,18 @@ def main():
         linewidth=0.45
     )
 
-    ax0.set_ylim(1000, 400)
+    # Marcar la presión de superficie; no representar HR, T ni viento
+    # extrapolados por el GFS por debajo de la orografía.
+    ps_plot = df["surface_pressure_hpa"].to_numpy(dtype=float)
+    ps_validas = ps_plot[np.isfinite(ps_plot)]
+    limite_inferior = max(1000.0, np.ceil(np.max(ps_validas) / 25.0) * 25.0) if len(ps_validas) else 1000.0
+    ax0.fill_between(x, ps_plot, limite_inferior, where=np.isfinite(ps_plot),
+                     color="#e5e5e5", zorder=3)
+    ax0.plot(x, ps_plot, color="#666666", linewidth=1.0, zorder=4)
+    ax0.set_ylim(limite_inferior, 400)
     ax0.set_ylabel("Presión\n(hPa)")
     ax0.grid(True, linestyle="--", alpha=0.45)
-    ax0.set_title("HR en altura, temperatura y viento", loc="left", fontsize=10)
+    ax0.set_title("HR en altura, temperatura y viento (gris: bajo terreno GFS)", loc="left", fontsize=10)
 
     cax_hr = fig.add_axes([0.93, 0.66, 0.012, 0.22])
 
