@@ -30,6 +30,7 @@ from metpy.units import units
 import metpy.calc as mpcalc
 
 from gfs_superficie import (
+    elevacion_ad_ft,
     M_A_FT, altura_geopotencial_m, altura_lcl_agl_ft, humedad_fraccion,
     leer_altura_superficie, leer_campo_punto, leer_presion_superficie,
     temperatura_c,
@@ -612,6 +613,12 @@ def dibujar_panel_indices(skew, indices):
         ("PWAT", fmt_indice(indices["PWAT"], 1, " mm"), "black"),
     ]
 
+    if np.isfinite(indices.get("AD_HGT_FT", np.nan)):
+        filas[2:2] = [
+            ("LCL rel. AD*", fmt_indice(indices["LCL_AD_AGL_FT"], 0, " ft"), "black"),
+            ("Elev. AD", fmt_indice(indices["AD_HGT_FT"], 0, " ft MSL"), "black"),
+            ("*Referencia", "geométrica, no techo", "black"),
+        ]
     x0, y0, dy = 0.018, 0.032, 0.023
     skew.ax.text(
         x0 - 0.008, y0 - 0.010,
@@ -806,6 +813,9 @@ def generar_sounding(archivo, carpeta_salidas, lat, lon, nombre_punto):
     p, T, Td, U, V = filtrar_perfil_hasta_150_hpa(p, T, Td, U, V)
 
     indices = calcular_indices(p, T, Td, U, V, superficie)
+
+    indices["AD_HGT_FT"] = elevacion_ad_ft(nombre_punto)
+    indices["LCL_AD_AGL_FT"] = indices["LCL_MSL_FT"] - indices["AD_HGT_FT"]
 
     fecha, ciclo, fff = obtener_ciclo_desde_nombre(archivo.name)
     valid_time = obtener_datetime_valido(ds_t)

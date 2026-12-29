@@ -15,6 +15,7 @@ from matplotlib.colors import BoundaryNorm, ListedColormap
 from matplotlib.patches import Patch
 
 from gfs_superficie import (humedad_fraccion, interp_perfil_atmosferico,
+                            elevacion_ad_ft, presion_a_altura_msl, altura_geopotencial_m,
                             leer_presion_superficie)
 
 logging.getLogger("cfgrib").setLevel(logging.ERROR)
@@ -738,6 +739,8 @@ def main():
     ceiling_msl_m_list = []
     surface_hgt_m_list = []
     surface_pressure_list = []
+    ad_pressure_list = []
+    ad_ft = elevacion_ad_ft(nombre_punto)
 
     perfiles_t = []
     perfiles_rh = []
@@ -1009,6 +1012,14 @@ def main():
         ceiling_msl_m_list.append(ceiling_msl_m)
         surface_hgt_m_list.append(surface_hgt_m)
         surface_pressure_list.append(ps)
+        p_ad = np.nan
+        if np.isfinite(ad_ft) and ds_gh is not None:
+            lev_z, _ = extraer_perfil_isobarico(ds_gh, lat, lon)
+            da_z = extraer_dataarray_punto(ds_gh, lat, lon)
+            z_m = np.asarray(altura_geopotencial_m(da_z)).reshape(-1)
+            if lev_z is not None and len(lev_z) == len(z_m):
+                p_ad = presion_a_altura_msl(ps, surface_hgt_m, lev_z, z_m, ad_ft * 0.3048)
+        ad_pressure_list.append(p_ad)
 
         perfiles_t.append(perfil_t)
         perfiles_rh.append(perfil_r)
@@ -1042,7 +1053,8 @@ def main():
         "lcdc": lcdc_list,
         "ceiling_msl_m": ceiling_msl_m_list,
         "surface_hgt_m": surface_hgt_m_list,
-        "surface_pressure_hpa": surface_pressure_list
+        "surface_pressure_hpa": surface_pressure_list,
+        "ad_pressure_hpa": ad_pressure_list
     })
 
     df["tiempo"] = pd.to_datetime(df["tiempo"])
@@ -1216,6 +1228,12 @@ def main():
     ax0.fill_between(x, ps_plot, limite_inferior, where=np.isfinite(ps_plot),
                      color="#e5e5e5", zorder=3)
     ax0.plot(x, ps_plot, color="#666666", linewidth=1.0, zorder=4)
+    if np.isfinite(ad_ft):
+        p_ad = df["ad_pressure_hpa"].to_numpy(dtype=float)
+        if np.any(np.isfinite(p_ad)):
+            ax0.plot(x, p_ad, color="#a02070", linestyle="--", linewidth=1.5,
+                     zorder=5, label=f"Elev. AD {ad_ft:.0f} ft MSL (referencia geométrica)")
+            ax0.legend(loc="upper right", fontsize=7)
     ax0.set_ylim(limite_inferior, 400)
     ax0.set_ylabel("Presión\n(hPa)")
     ax0.grid(True, linestyle="--", alpha=0.45)

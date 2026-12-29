@@ -142,3 +142,22 @@ def altura_lcl_agl_ft(p_lcl, ps, zs, p_niveles, z_niveles):
         return np.nan
     zlcl = np.interp(np.log(p_lcl), np.log(pp), zz)
     return max(0.0, zlcl - zs) * M_A_FT
+
+
+# Elevaciones verificadas de aeródromos, en pies MSL.
+def elevacion_ad_ft(nombre):
+    return {"marambio": 628.0}.get(nombre.strip().lower(), np.nan)
+
+
+def presion_a_altura_msl(ps, zs, p, z, altura_m):
+    """Presión interpolada en log(p) a una altura MSL; sin extrapolación."""
+    if p is None or z is None or not all(np.isfinite(v) for v in (ps, zs, altura_m)):
+        return np.nan
+    p, z = np.asarray(p, dtype=float), np.asarray(z, dtype=float)
+    ok = niveles_sobre_terreno(p, ps) & (p < ps) & np.isfinite(z) & (z > zs)
+    pp, zz = np.r_[ps, p[ok]], np.r_[zs, z[ok]]
+    orden = np.argsort(zz)
+    pp, zz = pp[orden], zz[orden]
+    if np.any(np.diff(zz) <= 0) or np.any(np.diff(pp) >= 0):
+        return np.nan
+    return float(np.exp(np.interp(altura_m, zz, np.log(pp), left=np.nan, right=np.nan)))
